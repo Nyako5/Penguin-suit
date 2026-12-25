@@ -19,28 +19,40 @@ public final class BridgeService implements AutoCloseable {
     private final ThreadPoolExecutor workers;
     private final ScheduledExecutorService maintenance;
     private final OwnedMediaIndex owned;
+    private final ClientCleanup clients;
+    private int ticks;
     private final Admission admission = new Admission();
     private final MediaFetcher fetcher = new MediaFetcher();
-    private final MediaInspector inspector = new MediaInspector();
     private final AtomicLong accepted = new AtomicLong(), duplicate = new AtomicLong(), failed = new AtomicLong();
     private volatile BridgeConfig config;
     private volatile boolean active = true;
+    // A disable/re-enable cycle must not revive work that was waiting for a slot, download or server tick.
+    private volatile Object inboundEpoch = new Object();
     private volatile long nextCleanup;
+    private long reportedFailures, nextWarning;
 
     public BridgeService(MinecraftServer server, BridgeConfig config, Path stateFile) throws IOException {
         this.server = server; this.config = config;
+        clients = new ClientCleanup(stateFile.resolveSibling("client-cleanup.json"));
+        try { clients.load(); } catch (IOException ex) { PenguinSuit.LOG.warn("[media] Client cleanup journal could not be loaded"); }
         owned = new OwnedMediaIndex(stateFile, new VerifiedDiskCache(server.getServerDirectory().resolve("srvcashe"), new OwnedMediaIndex.Cache() {
             public void store(String id, byte[] bytes) { ImageTcpServer.storeBytes(id, bytes); }
             public void delete(String id) { ImageTcpServer.deleteImage(id); }
-        }), System::currentTimeMillis, this::mediaRemoved);
+        }), System::currentTimeMillis, id -> {});
         workers = new ThreadPoolExecutor(config.workerThreads, config.workerThreads, 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(config.queueCapacity), factory("penguin-media-worker"), new ThreadPoolExecutor.AbortPolicy());
         maintenance = Executors.newSingleThreadScheduledExecutor(factory("penguin-media-cache"));
+        maintenance.scheduleWithFixedDelay(this::saveClients,5,5,TimeUnit.SECONDS);
         maintenance.scheduleWithFixedDelay(() -> {
             if (!active) return;
             try {
                 long now=System.currentTimeMillis();if(now<nextCleanup)return;nextCleanup=now+this.config.media.cacheCleanupSeconds*1000L;
-                owned.expire(this.config, now);
+                owned.maintain(this.config, now);
+                long failures = owned.failures();
+                if (failures != reportedFailures && now >= nextWarning) {
+                    PenguinSuit.LOG.warn("[media] {} cache deletion attempts failed; retained for retry", failures-reportedFailures);
+                    reportedFailures = failures; nextWarning = now + 300_000L;
+                }
             } catch (Exception e) { PenguinSuit.LOG.warn("Bridge cache maintenance failed: {}", e.getClass().getSimpleName()); }
         }, 5, 1, TimeUnit.SECONDS);
     }
@@ -49,6 +61,7 @@ public final class BridgeService implements AutoCloseable {
     }
 
     public boolean accept(MessageSnapshot message, String filtered, PenguinConfig sourceConfig, Object sourceHandler) {
+        Object epoch = inboundEpoch;
         BridgeConfig cfg = config;
         if (!active || !cfg.enabled || !cfg.forwarding.qqImages || !dev.penguinsuit.config.RuntimeSettings.incoming(message.group(),message.user(),!message.media().isEmpty()) || cfg.blockedGroups.contains(message.group()) || cfg.blockedUsers.contains(message.user())) return false;
         ChatBackend.Limits limits = ChatBackend.limits();
@@ -67,14 +80,14 @@ public final class BridgeService implements AutoCloseable {
             workers.execute(() -> {
                 boolean preparing=false;
                 try {
-                    while(active){
+                    while(active && epoch == inboundEpoch){
                         long remaining=slot-queueClock();
                         if(remaining<=0)break;
                         TimeUnit.MILLISECONDS.sleep(Math.min(250,remaining));
                     }
-                    if(!active)return;
+                    if(!active || epoch != inboundEpoch)return;
                     preparing=true;
-                    process(message,fallback,sender,caption,sourceConfig,sourceHandler,cfg,limits,resolution,
+                    process(message,fallback,sender,caption,sourceConfig,sourceHandler,cfg,limits,resolution,epoch,
                             ()->admission.complete(key,queueClock()));
                 } catch(InterruptedException e){Thread.currentThread().interrupt();}
                 finally{if(!preparing)admission.complete(key,queueClock());}
@@ -91,23 +104,30 @@ public final class BridgeService implements AutoCloseable {
     private static long queueClock(){return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());}
 
     private void process(MessageSnapshot message, String fallback, String sender, String caption, PenguinConfig sourceConfig,
-                         Object sourceHandler, BridgeConfig cfg, ChatBackend.Limits limits, AttachmentResolver.Resolution resolution,Runnable completed) {
+                         Object sourceHandler, BridgeConfig cfg, ChatBackend.Limits limits, AttachmentResolver.Resolution resolution,Object epoch,Runnable completed) {
         boolean publicationQueued=false;
         try {
         var result = MediaPreparation.prepare(resolution.images(), resolution.omitted(),
-                () -> authorized(message, sourceConfig, sourceHandler), uri -> {
-                byte[] data = message.emojis().faces().stream().anyMatch(f->uri.equals(f.source()))
-                        ?dev.penguinsuit.emoji.QqEmojiMedia.fetch(uri,fetcher,cfg,Math.min(cfg.maxDownloadBytes,limits.maxBytes()),limits.gifEnabled()&&cfg.media.emojiMode.equals("ANIMATED"),limits.gifDimension())
-                        :fetcher.fetch(uri, cfg, Math.min(cfg.maxDownloadBytes, limits.maxBytes()));
-                data=GifMode.apply(data,cfg.media.incomingGifMode,cfg,Math.min(cfg.maxDownloadBytes,limits.maxBytes()));
-                var info = inspector.inspect(data, cfg, limits.gifEnabled(), limits.gifDimension());
-                if (!active || Thread.currentThread().isInterrupted()) throw new MediaException("cancelled");
+                () -> epoch == inboundEpoch && authorized(message, sourceConfig, sourceHandler), uri -> {
+                byte[] input = message.emojis().faces().stream().anyMatch(f -> uri.equals(f.source()))
+                        ? dev.penguinsuit.emoji.QqEmojiMedia.fetch(uri, fetcher, cfg, cfg.maxDownloadBytes,
+                                limits.gifEnabled() && cfg.media.emojiMode.equals("ANIMATED"), limits.gifDimension())
+                        : fetcher.fetch(uri, cfg, cfg.maxDownloadBytes);
+                if (epoch != inboundEpoch) throw new MediaException("cancelled");
+                var prepared = IncomingMedia.prepare(input, cfg, limits.gifEnabled(), limits.gifDimension(), limits.maxBytes());
+                var data = prepared.bytes();
+                var info = prepared.info();
+                if (input != data && dev.penguinsuit.config.BridgeLog.detailed("media"))
+                    PenguinSuit.LOG.info("[media] converted bytes={} -> {} dimensions={}x{} frames={}",
+                            input.length, data.length, info.width(), info.height(), info.frames());
+                if (!active || epoch != inboundEpoch || Thread.currentThread().isInterrupted()) throw new MediaException("cancelled");
                 String id = owned.store(data, cfg);
                 return new ChatBackend.Prepared(id, info.width(), info.height());
             }, this::cleanup, e -> {
+                if (!active || epoch != inboundEpoch) return;
                 failed.incrementAndGet();
                 // Never print URLs, QQ IDs, signed query strings or exception messages from HTTP libraries.
-                String reason = e instanceof MediaException ? e.getMessage() : e.getClass().getSimpleName();
+                String reason = e instanceof MediaException media ? media.diagnostic() : e.getClass().getSimpleName();
                 PenguinSuit.LOG.warn("QQ media could not be prepared: {}", reason);
                 if (e instanceof LinkageError) PenguinSuit.LOG.warn(
                         "Image runtime unavailable; preserving text fallback. On headless Linux, restart Java with -Djava.awt.headless=true before -jar.");
@@ -119,7 +139,10 @@ public final class BridgeService implements AutoCloseable {
         for(int i:result.sourceIndices())if(i>=emojiStart)successfulEmojis.add(i-emojiStart);
         int failureCount = result.failures();
         try { server.execute(() -> {
-            try { deliver(message, fallback, sender, caption, sourceConfig, sourceHandler, ready, failureCount,successfulEmojis); }
+            try {
+                if (epoch != inboundEpoch) cleanupLater(ready);
+                else deliver(message, fallback, sender, caption, sourceConfig, sourceHandler, ready, failureCount,successfulEmojis);
+            }
             finally { try{owned.deliveryComplete(ready.stream().map(ChatBackend.Prepared::id).toList(), cfg.cacheDeliveryGraceSeconds);}finally{completed.run();} }
         }); publicationQueued=true; }
         catch (RejectedExecutionException e) { cleanup(ready); }
@@ -129,23 +152,24 @@ public final class BridgeService implements AutoCloseable {
     private boolean authorized(MessageSnapshot message, PenguinConfig sourceConfig, Object sourceHandler) {
         var penguin = PenguinServerMod.INSTANCE;
         var cfg = penguin.getConfig();
-        return active && dev.penguinsuit.config.RuntimeSettings.incoming(message.group(),message.user(),!message.media().isEmpty()) && penguin.getServer() == server && cfg == sourceConfig && penguin.getCommandHandler() == sourceHandler
+        // RuntimeSettings allows native Penguin passthrough while disabled. Bridge work must stop.
+        return enabled() && dev.penguinsuit.config.RuntimeSettings.incoming(message.group(),message.user(),!message.media().isEmpty()) && penguin.getServer() == server && cfg == sourceConfig && penguin.getCommandHandler() == sourceHandler
                 && cfg.getChatPostChat() && (cfg.getBotGroups().isEmpty() || cfg.getBotGroups().contains(message.group()))
                 && penguin.getState().isFullForwarding(message.group());
     }
 
     private void deliver(MessageSnapshot message, String fallback, String sender, String caption, PenguinConfig sourceConfig,
                          Object sourceHandler, List<ChatBackend.Prepared> ready, int failures,Set<Integer> successfulEmojis) {
-        if (!active) return;
         if (!authorized(message, sourceConfig, sourceHandler)) {
-            try { maintenance.execute(() -> cleanup(ready)); } catch (RejectedExecutionException ignored) {}
+            cleanupLater(ready);
             return;
         }
         if(!config.forwarding.qqImages){
-            cleanup(ready);
+            cleanupLater(ready);
             PenguinSuit.deliverIncomingText(message, caption, sourceConfig, sourceHandler);
             return;
         }
+        final String fallbackBody=message.link()==null?"":QqChatStyle.wire(caption);
         String groupId = ready.size() > 1 ? ChatBackend.newGroupId() : "";
         dev.penguinsuit.mention.MentionService.Incoming mention = message.mention();
         var mentionService = PenguinSuit.mentions();
@@ -157,7 +181,7 @@ public final class BridgeService implements AutoCloseable {
                 caption = AttachmentResolver.cleanCaption(QqChatStyle.wire(mention.rendered()));
             } catch (dev.penguinsuit.mention.MemberDirectory.Invalid e) {
                 if (mentionService != null) mentionService.incomingFailure(message,e.getMessage());
-                cleanup(ready); return;
+                cleanupLater(ready); return;
             }
         }
         final var renderedMention = mention;
@@ -167,9 +191,9 @@ public final class BridgeService implements AutoCloseable {
         final dev.penguinsuit.reply.ReplyService.Inbound inbound;
         try{inbound=replyEnabled?replies.prepareIncoming(message,caption,ready.stream().map(ChatBackend.Prepared::id).toList()):null;}
         catch(dev.penguinsuit.mention.MemberDirectory.Invalid|dev.penguinsuit.reply.ReplyLedger.Invalid e){
-            if(mentionService!=null)mentionService.incomingFailure(message,e.getMessage());cleanup(ready);return;
+            if(mentionService!=null)mentionService.incomingFailure(message,e.getMessage());cleanupLater(ready);return;
         }
-        if(replyEnabled&&inbound==null){cleanup(ready);return;}
+        if(replyEnabled&&inbound==null){cleanupLater(ready);return;}
         if(inbound!=null){
             String body=QqChatStyle.wire(inbound.rendered());
             String original=mention==null?QqChatStyle.wire(caption):QqChatStyle.wire(mention.rendered());
@@ -183,11 +207,12 @@ public final class BridgeService implements AutoCloseable {
         for (var player : List.copyOf(server.getPlayerList().getPlayers())) recipients.add(new DeliveryRouter.Recipient() {
             public boolean supportsMedia() { return ChatBackend.capable(player); }
             public void text(String text) { String suffix=message.mediaFallbackSuffix()+(text.startsWith(fallbackLine)?text.substring(fallbackLine.length()):"");
-                player.sendSystemMessage(inbound!=null?replies.fallback(inbound,message,suffix):renderedMention == null ? Component.literal(text)
+                player.sendSystemMessage(inbound!=null?replies.fallback(inbound,message,suffix):renderedMention == null ? message.linkedLine(text,fallbackBody)
                     : mentionService.incomingComponent(message,renderedMention,suffix));if(inbound!=null)replyViewers.add(player.getUUID()); }
             public void image(ChatBackend.Prepared image, String name, String body, String group, int index, int count) {
                 if(inbound==null)ChatBackend.image(player, image, name, body, group, index, count);
                 else{ChatBackend.image(player,image,name,body,group,index,count,inbound.quote());replyViewers.add(player.getUUID());}
+                clients.delivered(player.getUUID(),image.id());
             }
         });
         var summary = DeliveryRouter.deliver(recipients, ready, fallback, sender, caption, groupId, failures, failure ->
@@ -199,6 +224,15 @@ public final class BridgeService implements AutoCloseable {
         if(inbound!=null)replies.incomingPublished(inbound,new HashSet<>(replyViewers));
         else if (renderedMention != null && summary.recipients() > summary.failedRecipients()) mentionService.incomingDelivered(renderedMention);
     }
+    private void cleanupLater(List<ChatBackend.Prepared> prepared) {
+        if (prepared.isEmpty()) return;
+        try {
+            maintenance.execute(() -> cleanup(prepared));
+        } catch (RejectedExecutionException stopping) {
+            // Shutdown: leave ownership on disk for the next sweep, never delete on the server thread.
+            owned.deliveryComplete(prepared.stream().map(ChatBackend.Prepared::id).toList(), 0);
+        }
+    }
     private void cleanup(List<ChatBackend.Prepared> prepared) {
         for (var image : prepared) {
             try { owned.delete(image.id()); }
@@ -208,18 +242,28 @@ public final class BridgeService implements AutoCloseable {
             }
         }
     }
-    private void mediaRemoved(String id) {
-        if (!active) return;
-        try { server.execute(() -> notifyDeleted(List.of(id))); }
-        catch (RejectedExecutionException ignored) { /* Server is stopping. */ }
+    private void saveClients() {
+        try { clients.flush(); }
+        catch (IOException e) { PenguinSuit.LOG.warn("[media] Client cleanup journal save failed"); }
     }
-    private void notifyDeleted(List<String> ids) {
-        if (!active) return;
-        for (var player : server.getPlayerList().getPlayers())
-            for (String id : ids) {
-                try { ChatBackend.deleted(player, id); }
-                catch (RuntimeException e) { PenguinSuit.LOG.warn("Media deletion notification failed"); }
+    // Poll after handshake. Entries remain pending across disconnects and server restarts.
+    private List<String> lastIds = List.of();
+    private Set<String> activeIds = Set.of();
+    public void tick() {
+        if (!active || ++ticks % 10 != 0 || server.getPlayerList().getPlayers().isEmpty()) return;
+        if (clients.isEmpty()) return;
+        var ids = owned.ids();
+        if (ids != lastIds) { activeIds = Set.copyOf(ids); lastIds = ids; }
+        for (var player : server.getPlayerList().getPlayers()) {
+            if (!ChatBackend.capable(player)) continue;
+            var uuid = player.getUUID();
+            for (String id : clients.pending(uuid,activeIds,8)) {
+                try {
+                    if (!ChatBackend.deleted(player,id)) break;
+                    clients.sent(uuid,id);
+                } catch (RuntimeException failure) { break; }
             }
+        }
     }
     public void delete(String id, java.util.function.Consumer<String> result) {
         try {
@@ -242,7 +286,12 @@ public final class BridgeService implements AutoCloseable {
     public void reconfigure(BridgeConfig next) throws IOException {
         if (next.workerThreads != config.workerThreads || next.queueCapacity != config.queueCapacity)
             throw new IOException("workerThreads/queueCapacity changes require restart");
-        config = next; nextCleanup=0;
+        config = next;
+        if (!next.enabled || !next.forwarding.qqToGame || (!next.forwarding.qqImages && !next.forwarding.qqText)) {
+            inboundEpoch = new Object();
+            admission.resetSchedule();
+        }
+        nextCleanup=0;
     }
     public List<String> ids() { return owned.ids(); }
     public boolean enabled(){return active&&config.enabled;}
@@ -252,7 +301,7 @@ public final class BridgeService implements AutoCloseable {
                 + ", pending="+admission.pending()+", cache=" + owned.ids().size() + " images/" + owned.bytes() + " bytes";
     }
     @Override public void close() {
-        active = false; workers.shutdownNow(); maintenance.shutdownNow(); owned.close();
+        active = false; workers.shutdownNow(); maintenance.shutdownNow(); owned.close(); saveClients();
     }
     private static String bounded(String value, int limit) { return value.length() <= limit ? value : value.substring(0, limit); }
 }

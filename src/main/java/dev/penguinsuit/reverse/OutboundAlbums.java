@@ -68,5 +68,11 @@ public final class OutboundAlbums<C> {
         finished.entrySet().removeIf(e -> now - e.getValue() >= DEDUP_MS);
     }
     public synchronized int size() { return pending.size(); }
+    public synchronized List<Batch<C>> cancelPending(long now) {
+        var cancelled = pending.values().stream().map(Pending::snapshot).toList();
+        pending.keySet().forEach(key -> finished.put(key,now));
+        pending.clear();
+        return cancelled;
+    }
     public synchronized void clear() { pending.clear(); seen.clear(); finished.clear(); }
 }

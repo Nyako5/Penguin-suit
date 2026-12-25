@@ -20,7 +20,7 @@ public final class BridgeMixinPlugin implements IMixinConfigPlugin {
     @Override public void onLoad(String mixinPackage) {
         var loader = FabricLoader.getInstance();
         enabled = version("minecraft", "26.2") && version("penguin-server-fabric", "1.1.7")
-                && version("chat-remastered", "0.5.1+26.2");
+                && version("chat-remastered", "0.5.5+26.2");
         if (enabled) {
             try {
                 var mod = loader.getModContainer("penguin-server-fabric").orElseThrow();
@@ -85,10 +85,23 @@ public final class BridgeMixinPlugin implements IMixinConfigPlugin {
         ClassNode node = new ClassNode(); new ClassReader(bytes).accept(node, 0);
         String desc = "(Lnet/minecraft/server/MinecraftServer;Ljava/lang/String;)V";
         if (node.methods.stream().filter(m -> m.name.equals("scheduleUploadTimeout") && m.desc.equals(desc)).count() != 1) return false;
+        // The caption wrapper and the acceptance hook must be on the same native upload path.
+        String receiver = "(Ldev/errnick/chatremastered/network/packet/ImageUploadedPacket;"
+                + "Lnet/fabricmc/fabric/api/networking/v1/ServerPlayNetworking$Context;)V";
         int calls = 0;
-        for (var method : node.methods) for (var instruction : method.instructions)
-            if (instruction instanceof MethodInsnNode call && call.owner.equals(UPLOAD.replace('.', '/'))
-                    && call.name.equals("scheduleUploadTimeout") && call.desc.equals(desc)) calls++;
+        for (var method : node.methods) {
+            boolean registered = false;
+            for (var instruction : method.instructions) {
+                if (instruction instanceof org.objectweb.asm.tree.FieldInsnNode field
+                        && field.owner.equals("dev/errnick/chatremastered/server/ChatRemasteredState")
+                        && field.name.equals("externalPendingBroadcasts")) registered = true;
+                if (instruction instanceof MethodInsnNode call && call.owner.equals(UPLOAD.replace('.', '/'))
+                        && call.name.equals("scheduleUploadTimeout") && call.desc.equals(desc)) {
+                    if (!method.name.equals("lambda$register$0") || !method.desc.equals(receiver) || !registered) return false;
+                    calls++;
+                }
+            }
+        }
         return calls == 1;
     }
     public static boolean matchesQueue(byte[] bytes) {

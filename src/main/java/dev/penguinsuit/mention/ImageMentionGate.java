@@ -101,7 +101,7 @@ public final class ImageMentionGate {
             &&LuckPermsBridge.check(player.getUUID(),"chatremastered.photo.send",true);}
     private void reject(String key,Album album,ServerPlayer player,String reason){albums.remove(key);completed.put(key,System.currentTimeMillis());deny(Arrays.stream(album.slots).filter(Objects::nonNull).toList(),player,reason);}
     private void deny(List<Slot> slots,ServerPlayer player,String reason){
-        // CR 0.5.1 has no custom rejection reason; unknown ImageErrorPacket codes produce a misleading version warning.
+        // CR 0.5.5 has no custom rejection reason; unknown ImageErrorPacket codes produce a misleading version warning.
         service.failure(player,reason);
     }
     public ImagePlan plan(String id){return plans.get(id);}

@@ -29,7 +29,7 @@ public final class ChatBackend {
         sendImage(player,new ImageChatPacket(image.id(),sender,caption,image.width(),image.height(),
                 Component.literal(sender),quote.sender(),quote.text(),quote.image(),group,index,count));
     }
-    /** CR 0.5.1 encodes groupId with writeUtf(..., 40). Keep the complete random UUID at 37 chars. */
+    /** CR 0.5.5 encodes groupId with writeUtf(..., 40). Keep the complete random UUID at 37 chars. */
     public static String newGroupId(){return "pmbg_"+java.util.UUID.randomUUID().toString().replace("-","");}
     private static void sendImage(ServerPlayer player,ImageChatPacket packet){
         // Netty encodes asynchronously, too late for DeliveryRouter's fallback. Validate through the
@@ -38,9 +38,10 @@ public final class ChatBackend {
         try{ImageChatPacket.STREAM_CODEC.encode(buffer,packet);}finally{buffer.release();}
         ServerPlayNetworking.send(player,packet);
     }
-    public static void deleted(ServerPlayer player, String id) {
-        if (ChatRemasteredState.hasModInstalled(player.getUUID()) && ServerPlayNetworking.canSend(player, ImageDeletedPacket.TYPE))
-            ServerPlayNetworking.send(player, new ImageDeletedPacket(id, true));
+    public static boolean deleted(ServerPlayer player, String id) {
+        if (!ChatRemasteredState.hasModInstalled(player.getUUID()) || !ServerPlayNetworking.canSend(player, ImageDeletedPacket.TYPE)) return false;
+        ServerPlayNetworking.send(player, new ImageDeletedPacket(id, true));
+        return true;
     }
     public record Prepared(String id, int width, int height) {}
     private ChatBackend() {}

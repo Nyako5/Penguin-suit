@@ -48,6 +48,7 @@ public final class ReplyService implements AutoCloseable {
     public ReplyService(MinecraftServer server,MentionService mentions,BridgeConfig config,Path file)throws IOException{
         this.server=server;this.mentions=mentions;this.config=config;
         ledger=new ReplyLedger(file,config.replyMaxEntries,config.replyMaxBytes,config.replyRetentionMinutes*60000L);
+        ledger.batchReceipts(); // coalesce receipts into the periodic and shutdown flushes
         maintenance=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"penguin-reply-storage");t.setDaemon(true);return t;});
         maintenance.scheduleWithFixedDelay(()->{try{ledger.prune(System.currentTimeMillis());ledger.flush();
             imagePlans.entrySet().removeIf(e->System.currentTimeMillis()-e.getValue().entry().created()>600000);
@@ -121,7 +122,7 @@ public final class ReplyService implements AutoCloseable {
     }
     public Component fallback(Inbound in,MessageSnapshot message,String suffix){
         MutableComponent body=Component.empty();if(in.reply())body.append(Component.literal("[回复 "+in.quote().sender()+"："+HiddenReplyId.bounded(in.quote().text(),100)+"] ").withStyle(ChatFormatting.GRAY));
-        body.append(QqChatStyle.component(in.rendered())).append(suffix);
+        body.append(message.linked(QqChatStyle.component(in.rendered()))).append(suffix);
         return prefix(PenguinServerMod.INSTANCE.getConfig().getChatFromGroup(),message.name(),body);
     }
     private void sendReply(ServerPlayer player,String sender,Component senderComponent,String body,Quote quote,Component fallback){
@@ -136,10 +137,11 @@ public final class ReplyService implements AutoCloseable {
                 Inbound in=prepareIncoming(message,filtered,List.of());if(in==null)return;
                 String suffix=message.media().isEmpty()?"":" [图片]";List<UUID> delivered=new ArrayList<>();
                 for(ServerPlayer p:recipients()){
-                    if(in.reply())sendReply(p,in.entry().display(),Component.literal(in.entry().display()),
+                    if(in.reply() && message.link()!=null)p.sendSystemMessage(fallback(in,message,suffix));
+                    else if(in.reply())sendReply(p,in.entry().display(),Component.literal(in.entry().display()),
                             HiddenReplyId.decorate(QqChatStyle.wire(in.rendered())+suffix,in.entry().id()),in.quote(),fallback(in,message,suffix));
                     else{
-                        Component body=QqChatStyle.component(in.rendered()).copy().append(suffix);
+                        Component body=Component.empty().append(message.linked(QqChatStyle.component(in.rendered()))).append(suffix);
                         if(replyCapable(p)&&in.entry().text().length()+suffix.length()+HiddenReplyId.LENGTH<=256)body=Component.literal(HiddenReplyId.encode(in.entry().id())).append(body);
                         p.sendSystemMessage(prefix(cfg.getChatFromGroup(),message.name(),body));
                     }

@@ -2,7 +2,7 @@
 
 Penguin suit 是一款用于连接 Minecraft 与 QQ 群的 Fabric 服务端 mod，基于 **PenguinClient-Fabric** 和 **Chat Remastered**，扩充了 **PenguinClient-Fabric** 的部分功能，提供双向图文转发、跨端 @、跨端消息回复和事件通知等服务。
 
-**这是一款服务端 mod，支持 Minecraft Java 版 26.2，当前版本：`0.9.5+26.2`，需要搭配 Chat Remastered 0.5.1+26.2 和 PenguinClient-Fabric v1.1.7 使用**
+**这是一款服务端 mod，支持 Minecraft Java 版 26.2，当前正式版 `0.9.6+26.2`，需要搭配 Chat Remastered 0.5.5+26.2 和 PenguinClient-Fabric v1.1.7 使用**
 
 Penguin suit 通过运行时 Mixin 接入两个模组。客户端无需安装 Penguin suit 即可使用，但如果你希望在游戏中查看图片、播放 GIF、发送图片或使用回复界面，则需要安装匹配版本的 Chat Remastered
 
@@ -11,7 +11,8 @@ Penguin suit 通过运行时 Mixin 接入两个模组。客户端无需安装 Pe
 | 功能 | 说明 |
 | --- | --- |
 | 聊天互通 | QQ 群与游戏聊天互通，支持从 QQ 到游戏的分节符§转义，两个方向可分别设置开关和消息格式 |
-| 图片与 GIF 转发 | 将图片、GIF 和 QQ 表情进行转发，并借助 Chat Remastered 在客户端显示出来；支持动画、静态与文字模式 |
+| 图片与 GIF 转发 | 双向转发图片、GIF 和 QQ 表情，支持动画、静态与文字模式；从 QQ 收到的大图和 GIF 会在超出转发限制时尝试压缩 |
+| QQ 文件与分享 | 文件、闪传、合并转发和分享卡片显示简略信息；分享中有可用的网页链接时，可在游戏内点击打开 |
 | 双向 @ | 转发 QQ 群中的 @，支持在游戏内通过 `/at` 来 @ 别人，支持双向跨端 @ |
 | 认证绑定 | 通过三步认证将玩家 UUID 与对应群内的 QQ OpenID 进行绑定 |
 | 回复转发 | 使用 Chat Remastered 的 Reply 功能进行消息回复，并同步显示在 QQ 群内，QQ 群内的回复消息也会通过此功能显示到游戏中 |
@@ -36,7 +37,7 @@ Penguin suit 通过运行时 Mixin 接入两个模组。客户端无需安装 Pe
 | Fabric API | 适用于 26.2 的 **0.157.0 或以上版本** |
 | Fabric Language Kotlin | **1.13.13+kotlin.2.4.10** |
 | PenguinClient-Fabric | **1.1.7 的 mc26.2 发布包** |
-| Chat Remastered | **0.5.1+26.2** |
+| Chat Remastered | **0.5.5+26.2** |
 | MixinExtras | **0.5.5**，已内置于 Penguin suit |
 
 ## 使用方法
@@ -110,7 +111,9 @@ Steve落地过猛
 | `filters` / `directory` | 过滤设置与成员目录设置 |
 | `network` / `messages` / `logs` | QQ API 超时、文案模板及日志设置 |
 
-大多数设置修改后执行 `/penguinsuit reload` 即可生效，`QQtogame.queue.workerThreads` 和 `QQtogame.queue.capacity` 需要重启生效。注意：重载会取消待完成认证与未发送的出站任务
+大多数设置修改后执行 `/penguinsuit reload` 即可生效，`QQtogame.queue.workerThreads` 和 `QQtogame.queue.capacity` 需要重启生效。
+
+重载会取消待完成的认证和排队的游戏事件，保留已完成的绑定。游戏发往 QQ 的图片组在转发规则兼容时继续发送。关闭总开关或 QQ 到游戏的转发后，尚未投递的入站图片会取消；仅关闭图片且保留文字时，改为显示 `[图片]`。
 
 常用管理命令（需要服务器管理权限）
 
@@ -125,8 +128,8 @@ Steve落地过猛
 | `/penguinsuit bot exclude <成员>` | 手动排除目标 |
 | `/penguinsuit bot include <成员>` | 撤销手动排除 |
 | `/penguinsuit cache preview` | 查看缓存清理预览 |
-| `/penguinsuit cache expired confirm` | 清理已过期的转发缓存 |
-| `/penguinsuit cache clear confirm` | 清理已过期的的媒体缓存 |
+| `/penguinsuit cache expired confirm` | 仅清理已过期且不在保护期内的桥接图片 |
+| `/penguinsuit cache clear confirm` | 清理所有不在保护期内的桥接图片，包括尚未过期的图片 |
 
 ## 缓存与数据
 
@@ -141,6 +144,8 @@ Steve落地过猛
 | `config/penguin-suit/owned-media.json` | 入站图片索引 |
 | `config/penguin-suit/qq-materials.json` | 上传缓存索引 |
 | `srvcashe/` | Chat Remastered 服务端媒体文件 |
+
+QQ → 游戏默认允许下载最大 **16 MiB** 的原图（`maxDownloadBytes`），转发单图默认上限为 **8 MiB**（`maxForwardBytes`），同时受 Chat Remastered 的限制。超出下载上限的原图不会下载。
 
 QQ → 游戏图片缓存默认上限为 **256 MiB、256 张、保留 24 小时**，每 60 秒检查是否过期，投递保护期为 120 秒。达到上限时优先删除最旧且不受保护的缓存，当没有可清理空间时图片会回退为文字
 

@@ -34,11 +34,13 @@ public final class ReverseBridge implements AutoCloseable {
     private final ScheduledExecutorService worker;
     private final AtomicLong accepted = new AtomicLong(), sent = new AtomicLong(), failed = new AtomicLong(), textFallbacks = new AtomicLong();
     private volatile BridgeConfig config;
+    // Stable across unrelated reloads, replaced only when an upload policy changes.
+    private volatile BridgeConfig policy;
     private volatile boolean active = true;
     private volatile long rateLimitedUntil;
 
     public ReverseBridge(MinecraftServer server, BridgeConfig config, java.nio.file.Path materialJournal) throws java.io.IOException {
-        this.server = server; this.config = config;
+        this.server = server; this.config = config; this.policy = config;
         this.materials = new QqMaterialLedger(materialJournal);
         worker = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "penguin-media-outbound"); t.setDaemon(true); return t;
@@ -56,7 +58,7 @@ public final class ReverseBridge implements AutoCloseable {
     private void acceptOnServer(OutboundAlbums.Image image) {
         try {
             var penguin = PenguinServerMod.INSTANCE;
-            var context = new Context(penguin.getConfig(), penguin.getQqClient(), config);
+            var context = new Context(penguin.getConfig(), penguin.getQqClient(), policy);
             if (!allowedOnServer(context, image, null)) return;
             var result = albums.offer(image, context, System.currentTimeMillis(), config.gameToQqQueueCapacity, config.maxImagesPerMessage);
             if (result == OutboundAlbums.Admission.ACCEPTED) accepted.incrementAndGet();
@@ -70,7 +72,7 @@ public final class ReverseBridge implements AutoCloseable {
         var replies=PenguinSuit.replies();
         if(replies!=null&&replies.imagePlan(image.id())!=null&&(!replies.imagePlan(image.id()).forward()||!replies.validImage(image.id())))return false;
         var cfg = config; var penguin = PenguinServerMod.INSTANCE;
-        if (!active || cfg != context.bridgeConfig() || !cfg.enabled || !cfg.gameToQqEnabled || penguin.getServer() != server
+        if (!active || policy != context.bridgeConfig() || !cfg.enabled || !cfg.gameToQqEnabled || penguin.getServer() != server
                 || ChatRemasteredState.currentServer != server || penguin.getConfig() != context.config()
                 || penguin.getQqClient() != context.client() || !context.config().getChatPostChat()
                 || context.config().getBotAppId().isBlank() || context.config().getBotSecret().isBlank()) return false;
@@ -109,7 +111,7 @@ public final class ReverseBridge implements AutoCloseable {
     private void prepare(OutboundAlbums.Batch<Context> batch) {
         var first = batch.images().getFirst(); var cfg = config;
         Work created = null;
-        if (!allowed(batch.context(), first, null)) return;
+        if (!allowed(batch.context(), first, null)) { fail(first,"upload_no_longer_allowed"); return; }
         var mentions = PenguinSuit.mentions();
         var mentionPlan = mentions == null ? null : mentions.images().plan(first.id());
         var replies=PenguinSuit.replies();var replyPlan=replies==null?null:replies.imagePlan(first.id());
@@ -120,7 +122,7 @@ public final class ReverseBridge implements AutoCloseable {
         OutboundBudget.Lease lease = null;
         try {
             for (var image : batch.images()) {
-                if (!allowed(batch.context(), image, null)) return;
+                if (!allowed(batch.context(), image, null)) { fail(first,"upload_no_longer_allowed"); return; }
                 byte[] bytes = ImageTcpServer.getCachedBytes(image.id());
                 if (bytes == null || bytes.length > cfg.gameToQqMaxBytes) throw new QqMediaApi.Failure("image_size_or_missing", 0, 0);
                 if(cfg.media.outgoingGifMode.equals("STATIC")){var limits=new BridgeConfig();limits.maxDownloadBytes=cfg.gameToQqMaxBytes;limits.maxDimension=cfg.maxDimension;limits.maxPixels=cfg.maxPixels;limits.maxGifFrames=cfg.maxGifFrames;limits.maxGifDecodedPixels=cfg.maxGifDecodedPixels;
@@ -251,10 +253,10 @@ public final class ReverseBridge implements AutoCloseable {
                     &&allowedAlbum(batch.context(),batch.images(),group);
         }
         void expireWaiting() {
-            boolean stale = batch.context().bridgeConfig() != config;
+            boolean stale = batch.context().bridgeConfig() != policy;
             if ((stale || System.currentTimeMillis() - created > config.gameToQqTimeoutSeconds * 1000L)
                     && phase.compareAndSet(0, 2)) {
-                if (!stale) fail(batch.images().getFirst(), "queue_timeout");
+                fail(batch.images().getFirst(), stale ? "forwarding_policy_changed" : "queue_timeout");
                 close();
             }
         }
@@ -275,8 +277,26 @@ public final class ReverseBridge implements AutoCloseable {
             if (active && player != null) player.sendSystemMessage(Component.literal(dev.penguinsuit.config.RuntimeSettings.text(config.messages.outgoingFailure,"message",text)));
         }); } catch (RejectedExecutionException ignored) {}
     }
-    public void reconfigure(BridgeConfig config) {
-        this.config = config; albums.clear();
+    public static boolean compatible(BridgeConfig a,BridgeConfig b) {
+        return a.enabled == b.enabled && a.gameToQqEnabled == b.gameToQqEnabled
+                && a.forwarding.gameToQq == b.forwarding.gameToQq && a.forwarding.gameImages == b.forwarding.gameImages
+                && a.forwarding.gameMentions == b.forwarding.gameMentions && a.mentions.enabled == b.mentions.enabled
+                && a.repliesEnabled == b.repliesEnabled && a.blockedGroups.equals(b.blockedGroups)
+                && a.filters.blockedPlayerNames.equals(b.filters.blockedPlayerNames)
+                && a.filters.blockedPlayerUuids.equals(b.filters.blockedPlayerUuids)
+                && a.media.outgoingGifMode.equals(b.media.outgoingGifMode)
+                && a.gameToQqMaxBytes == b.gameToQqMaxBytes && a.gameToQqMaxPendingBytes == b.gameToQqMaxPendingBytes
+                && a.maxImagesPerMessage == b.maxImagesPerMessage && a.maxDimension == b.maxDimension
+                && a.maxPixels == b.maxPixels && a.maxGifFrames == b.maxGifFrames
+                && a.maxGifDecodedPixels == b.maxGifDecodedPixels && a.gameToQqTimeoutSeconds == b.gameToQqTimeoutSeconds;
+    }
+    public void reconfigure(BridgeConfig next) {
+        boolean keep = compatible(config,next);
+        this.config = next;
+        if (keep) return;
+        policy = next;
+        for (var batch : albums.cancelPending(System.currentTimeMillis()))
+            fail(batch.images().getFirst(),"forwarding_policy_changed");
         for (Work work : List.copyOf(live)) work.expireWaiting();
     }
     public String status() { return "MC->QQ " + (config.enabled&&config.gameToQqEnabled&&config.forwarding.gameToQq ? "enabled" : "disabled")

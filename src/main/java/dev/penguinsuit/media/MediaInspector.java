@@ -27,13 +27,9 @@ public final class MediaInspector {
                 int height = gif ? (bytes[8] & 255) | ((bytes[9] & 255) << 8) : reader.getHeight(0);
                 int maxDim = gif ? Math.min(cfg.maxDimension, gifMaxDimension) : cfg.maxDimension;
                 checkDimensions(width, height, maxDim, cfg.maxPixels);
-                int frames = gif ? reader.getNumImages(true) : 1;
-                if (frames < 1 || frames > cfg.maxGifFrames) throw new MediaException("gif_frame_limit");
-                if (gif && (long) width * height * frames > cfg.maxGifDecodedPixels)
-                    throw new MediaException("gif_pixel_budget");
+                int frames = gif ? frameCount(reader, cfg, width, height) : 1;
                 for (int i = 0; i < frames; i++) {
                     if (Thread.currentThread().isInterrupted()) throw new MediaException("cancelled");
-                    checkDimensions(reader.getWidth(i), reader.getHeight(i), maxDim, cfg.maxPixels);
                     var decoded = reader.read(i);
                     if (decoded == null) throw new MediaException("invalid_frame");
                     decoded.flush();
@@ -42,8 +38,28 @@ public final class MediaInspector {
             } finally { reader.dispose(); }
         }
     }
-    private static void checkDimensions(int w, int h, int maxDim, long maxPixels) throws MediaException {
-        if (w < 1 || h < 1 || w > maxDim || h > maxDim || (long) w * h > maxPixels)
-            throw new MediaException("image_dimensions");
+    // Inspect only as far as the first over-budget frame. A tiny logical screen must not
+    // conceal a much larger frame or cause an unbounded frame scan before validation.
+    static int frameCount(javax.imageio.ImageReader reader, BridgeConfig cfg, int width, int height) throws IOException {
+        checkDimensions(width, height, 16384, cfg.maxPixels);
+        for (int i = 0; ; i++) {
+            if (Thread.currentThread().isInterrupted()) throw new MediaException("cancelled");
+            int w;
+            try { w = reader.getWidth(i); }
+            catch (IndexOutOfBoundsException end) {
+                if (i == 0) throw new MediaException("invalid_frame");
+                return i;
+            }
+            if (i >= cfg.maxGifFrames) throw new MediaException("gif_frame_limit", i + 1, cfg.maxGifFrames);
+            long pixels = (long) width * height * (i + 1);
+            if (pixels > cfg.maxGifDecodedPixels) throw new MediaException("gif_pixel_budget", pixels, cfg.maxGifDecodedPixels);
+            int h = reader.getHeight(i);
+            if (w < 1 || h < 1 || w > width || h > height) throw new MediaException("invalid_frame_bounds");
+        }
+    }
+    static void checkDimensions(int w, int h, int maxDim, long maxPixels) throws MediaException {
+        if (w < 1 || h < 1 || w > maxDim || h > maxDim)
+            throw new MediaException("image_dimensions", Math.max(w,h), maxDim);
+        if ((long) w * h > maxPixels) throw new MediaException("image_pixel_limit", (long) w * h, maxPixels);
     }
 }

@@ -298,6 +298,7 @@ public final class MentionService implements AutoCloseable {
     public void bindingChanged(String group,String openid){if(isScope(group)){directory.bindingChanged(scope(),openid);authentication.externalChange(scope(),openid);}}
     public Incoming incoming(GroupMessage message,String raw){
         if(!active||!mentionsEnabled()||!config.forwarding.qqMentions||!isScope(message.getGroupId()))return null;
+        if (raw.indexOf('@') < 0 && !raw.contains("<qqbot-at-")) return null;
         refresh();
         var source=MentionMessage.fromQq(raw,scope(),directory);if(!source.hasMentions())return null;
         var r=source.render(directory);return new Incoming(source,r,r.plain(),message.getGroupId()+"/"+message.getId());
@@ -315,8 +316,8 @@ public final class MentionService implements AutoCloseable {
     public Component incomingComponent(MessageSnapshot message, Incoming incoming, String suffix){
         String template=PenguinServerMod.INSTANCE.getConfig().getChatFromGroup().replace("{name}",MemberDirectory.safeName(message.name()));
         int index=template.indexOf("{message}");
-        if(index<0)return Component.literal(template).append(dev.penguinsuit.bridge.QqChatStyle.component(incoming.rendered())).append(suffix);
-        return Component.literal(template.substring(0,index)).append(dev.penguinsuit.bridge.QqChatStyle.component(incoming.rendered()))
+        if(index<0)return Component.literal(template).append(message.linked(dev.penguinsuit.bridge.QqChatStyle.component(incoming.rendered()))).append(suffix);
+        return Component.literal(template.substring(0,index)).append(message.linked(dev.penguinsuit.bridge.QqChatStyle.component(incoming.rendered())))
                 .append(template.substring(index+9)).append(suffix);
     }
     public void incomingText(MessageSnapshot message, PenguinConfig sourceConfig, Object sourceHandler){

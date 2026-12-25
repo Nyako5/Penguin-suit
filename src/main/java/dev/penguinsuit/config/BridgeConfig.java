@@ -53,7 +53,8 @@ public final class BridgeConfig {
     public int workerThreads = 2;
     public int queueCapacity = 32;
     public int maxImagesPerMessage = 5;
-    public long maxDownloadBytes = 8L * 1024 * 1024;
+    public long maxDownloadBytes = 16L * 1024 * 1024;
+    public long maxForwardBytes = 8L * 1024 * 1024;
     public int connectTimeoutMillis = 5000;
     public int downloadTimeoutMillis = 15000;
     public int maxRedirects = 3;
@@ -200,6 +201,7 @@ public final class BridgeConfig {
                 || gameToQqMaterialTtlMinutes < 10 || gameToQqMaterialTtlMinutes > 10080
                 || gameToQqMaterialGraceSeconds < 0 || gameToQqMaterialGraceSeconds > 600
                 || maxImagesPerMessage < 1 || maxImagesPerMessage > 10
+                || maxForwardBytes < 1024 || maxForwardBytes > 32L * 1024 * 1024
                 || maxDownloadBytes < 1024 || maxDownloadBytes > 32L * 1024 * 1024
                 || connectTimeoutMillis < 100 || connectTimeoutMillis > 30000
                 || downloadTimeoutMillis < 100 || downloadTimeoutMillis > 60000
@@ -207,7 +209,7 @@ public final class BridgeConfig {
                 || maxDimension < 1 || maxDimension > 8192 || maxPixels < 1 || maxPixels > 67_108_864
                 || maxGifFrames < 1 || maxGifFrames > 500
                 || maxGifDecodedPixels < 1 || maxGifDecodedPixels > 200_000_000
-                || maxOwnedCacheBytes < maxDownloadBytes || maxOwnedCacheBytes > 2L * 1024 * 1024 * 1024
+                || maxOwnedCacheBytes < Math.min(maxDownloadBytes, maxForwardBytes) || maxOwnedCacheBytes > 2L * 1024 * 1024 * 1024
                 || maxOwnedImages < 1 || maxOwnedImages > 2000 || cacheTtlMinutes < 1 || cacheTtlMinutes > 10080
                 || cacheDeliveryGraceSeconds < 0 || cacheDeliveryGraceSeconds > 600
                 || dedupSeconds < 1 || dedupSeconds > 3600

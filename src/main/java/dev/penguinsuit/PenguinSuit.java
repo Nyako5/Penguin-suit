@@ -53,7 +53,8 @@ public final class PenguinSuit implements ModInitializer {
                 gameEvents = new dev.penguinsuit.events.GameEventService(server, config,
                         stateDirectory);
                 state = "ready";
-                LOG.info("26.2 Penguin suit ready. Penguin 1.1.7 + Chat Remastered 0.5.1+26.2.");
+                LOG.info("26.2 Penguin suit ready. Penguin 1.1.7 + Chat Remastered {}.",
+                        FabricLoader.getInstance().getModContainer("chat-remastered").orElseThrow().getMetadata().getVersion().getFriendlyString());
             } catch (Exception e) {
                 if (gameEvents != null) { gameEvents.close(); gameEvents = null; }
                 if(replies!=null){replies.close();replies=null;}
@@ -76,6 +77,7 @@ public final class PenguinSuit implements ModInitializer {
         });
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
             var current = mentions; if (current != null) current.tick();
+            var media = service; if (media != null) media.tick();
         });
         net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             var current = mentions; if (current != null) { current.observe(handler.player); current.refresh(); }
@@ -140,7 +142,7 @@ public final class PenguinSuit implements ModInitializer {
                                 if (replies != null) replies.reconfigure(next);
                                 if (gameEvents != null) gameEvents.reconfigure(next);
                                 dev.penguinsuit.config.RuntimeSettings.apply(next);
-                                ctx.getSource().sendSuccess(() -> Component.literal("桥接配置已重载；未发送出站任务和待完成认证已取消，入站任务投递前重新检查转发权限。"), false); return 1;
+                                ctx.getSource().sendSuccess(() -> Component.literal("桥接配置已重载。待完成认证和排队的游戏事件已取消；转发规则兼容时保留待发图片组。入站消息投递前会重新检查权限。"), false); return 1;
                             } catch (Exception e) { ctx.getSource().sendFailure(Component.literal("重载失败：" + e.getMessage())); return 0; }
                         }))
                         .then(Commands.literal("delete").then(Commands.argument("imageId", StringArgumentType.word())
@@ -183,7 +185,7 @@ public final class PenguinSuit implements ModInitializer {
             var settings=dev.penguinsuit.config.RuntimeSettings.get();
             if(!dev.penguinsuit.config.RuntimeSettings.incoming(message.group(),message.user(),!message.media().isEmpty()))return true;
             if (current.accept(message, filtered, config, handler)) return true;
-            if(settings.enabled&&!settings.forwarding.qqImages&&!message.media().isEmpty()){
+            if(settings.enabled&&(message.link()!=null||(!settings.forwarding.qqImages&&!message.media().isEmpty()))){
                 deliverIncomingText(message,filtered,config,handler);return true;
             }
             return incomingText(message,filtered,config,handler);
@@ -213,7 +215,7 @@ public final class PenguinSuit implements ModInitializer {
                     ||!dev.penguinsuit.config.RuntimeSettings.incoming(message.group(),message.user(),!message.media().isEmpty()))return;
             String body=dev.penguinsuit.bridge.QqChatStyle.wire(filtered)+(message.media().isEmpty()?"":filtered.isBlank()?"[图片]":" [图片]");
             String line=penguin.formatGroupMessage(message.name(),message.filteredMessage(body));
-            server.getPlayerList().broadcastSystemMessage(Component.literal(line),false);
+            server.getPlayerList().broadcastSystemMessage(message.linkedLine(line,body),false);
         });
     }
     public static dev.penguinsuit.emoji.QqEmojiMessage.Parsed qqEmojis(String text){

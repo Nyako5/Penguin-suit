@@ -40,14 +40,32 @@ public final class MediaFetcher {
                 if (status != 200) throw new MediaException("http_" + status);
                 String encoding = connection.getContentEncoding();
                 if (encoding != null && !encoding.equalsIgnoreCase("identity")) throw new MediaException("encoded_body");
-                if (connection.getContentLengthLong() > limit) throw new MediaException("file_too_large");
-                try (var input = connection.getInputStream(); var output = new ByteArrayOutputStream()) {
+                long declared = connection.getContentLengthLong();
+                if (declared > limit) throw new MediaException("file_too_large", declared, limit);
+                try (var input = connection.getInputStream()) {
+                    // QQ normally supplies Content-Length. Read directly into the final array instead
+                    // of growing a second multi-megabyte buffer and copying the entire download.
+                    if (declared >= 0 && declared <= Integer.MAX_VALUE - 8) {
+                        byte[] bytes = new byte[(int)declared];
+                        int offset = 0;
+                        while (offset < bytes.length) {
+                            if (Thread.currentThread().isInterrupted()) throw new MediaException("cancelled");
+                            connection.setReadTimeout(remaining(deadline));
+                            int n = input.read(bytes, offset, Math.min(16384, bytes.length - offset));
+                            if (n < 0) throw new MediaException("incomplete_download", offset, declared);
+                            offset += n;
+                        }
+                        connection.setReadTimeout(remaining(deadline));
+                        if (input.read() != -1) throw new MediaException("invalid_content_length");
+                        return bytes;
+                    }
+                    var output = new ByteArrayOutputStream(8192);
                     byte[] buffer = new byte[8192];
                     int count;
                     while ((count = input.read(buffer)) != -1) {
                         if (Thread.currentThread().isInterrupted()) throw new MediaException("cancelled");
                         connection.setReadTimeout(remaining(deadline));
-                        if ((long) output.size() + count > limit) throw new MediaException("file_too_large");
+                        if ((long) output.size() + count > limit) throw new MediaException("file_too_large", (long) output.size() + count, limit);
                         output.write(buffer, 0, count);
                     }
                     return output.toByteArray();

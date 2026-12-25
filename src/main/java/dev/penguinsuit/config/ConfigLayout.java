@@ -20,6 +20,7 @@ public final class ConfigLayout {
             media.emojiMode QQtogame.emoji.mode
             media.incomingGifMode QQtogame.gifMode
             maxDownloadBytes QQtogame.download.maxDownloadBytes
+            maxForwardBytes QQtogame.download.maxForwardBytes
             connectTimeoutMillis QQtogame.download.connectTimeoutMillis
             downloadTimeoutMillis QQtogame.download.downloadTimeoutMillis
             maxRedirects QQtogame.download.maxRedirects

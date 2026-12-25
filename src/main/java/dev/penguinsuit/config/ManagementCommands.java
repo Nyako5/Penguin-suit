@@ -16,7 +16,7 @@ public final class ManagementCommands {
             if(action.equals("get"))key.executes(c->run(c.getSource(),()->ConfigEditor.get(file,StringArgumentType.getString(c,"key"))));
             else key.then(Commands.argument("value",StringArgumentType.greedyString()).executes(c->run(c.getSource(),()->{
                 String k=StringArgumentType.getString(c,"key");ConfigEditor.set(file,k,StringArgumentType.getString(c,"value"));
-                return "已保存 "+ConfigEditor.canonicalKey(k)+"；"+(ConfigEditor.requiresRestart(k)?"需要重启服务器。":"执行 /penguinsuit reload 生效；会取消未完成认证和未发送出站任务。");
+                return "已保存 "+ConfigEditor.canonicalKey(k)+"；"+(ConfigEditor.requiresRestart(k)?"需要重启服务器。":"执行 /penguinsuit reload 生效；重载会取消待完成认证和排队的游戏事件，转发规则兼容时保留待发图片组。");
             })));
             config.then(Commands.literal(action).then(key));
         }

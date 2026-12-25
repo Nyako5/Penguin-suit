@@ -69,22 +69,49 @@ public final class OwnedMediaIndex {
         protectedUntil.put(id, Long.MAX_VALUE);
         return id;
     }
+    private long failures;
+    public synchronized long failures() { return failures; }
+    private List<Entry> oldest() {
+        return entries.values().stream().sorted(Comparator.comparingLong(Entry::created)).toList();
+    }
     private void makeRoom(long incomingBytes, BridgeConfig cfg) throws IOException {
-        long projectedBytes = bytes + incomingBytes;
-        int projectedCount = entries.size() + 1;
-        if (projectedBytes <= cfg.maxOwnedCacheBytes && projectedCount <= cfg.maxOwnedImages) return;
+        if (fits(cfg, incomingBytes, 1)) return;
         long now = clock.getAsLong();
-        List<String> victims = new ArrayList<>();
-        for (Entry entry : entries.values().stream().sorted(Comparator.comparingLong(Entry::created)).toList()) {
-            if (isProtected(entry.id(), now)) continue;
-            victims.add(entry.id());
-            projectedBytes -= entry.bytes(); projectedCount--;
-            if (projectedBytes <= cfg.maxOwnedCacheBytes && projectedCount <= cfg.maxOwnedImages) break;
-        }
-        // Do not delete a partial set when protected images would still prevent admission.
-        if (projectedBytes > cfg.maxOwnedCacheBytes || projectedCount > cfg.maxOwnedImages)
+        List<Entry> candidates = oldest().stream().filter(e -> !isProtected(e.id(),now)).toList();
+        if (entries.size() + 1 - candidates.size() > cfg.maxOwnedImages ||
+                bytes + incomingBytes - candidates.stream().mapToLong(Entry::bytes).sum() > cfg.maxOwnedCacheBytes)
             throw new MediaException("bridge_cache_busy");
-        for (String victim : victims) delete(victim);
+        discard(candidates, cfg, incomingBytes, 1, false);
+        if (!fits(cfg,incomingBytes,1)) throw new MediaException("bridge_cache_busy");
+    }
+    private boolean fits(BridgeConfig cfg,long extra,int count) {
+        return bytes + extra <= cfg.maxOwnedCacheBytes && entries.size() + count <= cfg.maxOwnedImages;
+    }
+    // A locked file retains its quota, but must never block the remainder of the sweep.
+    // Commit the manifest once per batch; on write failure keep the old ownership for retry.
+    private List<String> discard(List<Entry> candidates, BridgeConfig cfg,long extra,int count,boolean all) throws IOException {
+        List<Entry> deleted = new ArrayList<>();
+        long remaining = bytes;
+        for (Entry e : candidates) {
+            if (!all && remaining + extra <= cfg.maxOwnedCacheBytes && entries.size()+count <= cfg.maxOwnedImages) break;
+            try { cache.delete(e.id()); }
+            catch (IOException | RuntimeException failure) { failures++; continue; }
+            deleted.add(e); entries.remove(e.id()); remaining -= e.bytes();
+        }
+        if (deleted.isEmpty()) return List.of();
+        try { persist(); }
+        catch (IOException failure) {
+            for (var e : deleted) entries.put(e.id(),e);
+            refresh(); throw failure;
+        }
+        refresh();
+        for (var e : deleted) { protectedUntil.remove(e.id()); removed.accept(e.id()); }
+        return deleted.stream().map(Entry::id).toList();
+    }
+    public synchronized void maintain(BridgeConfig cfg,long now) throws IOException {
+        expire(cfg,now);
+        if (!fits(cfg,0,0)) discard(oldest().stream().filter(e -> !isProtected(e.id(),now)
+                && now-e.created() < cfg.cacheTtlMinutes*60000L).toList(),cfg,0,0,false);
     }
     private boolean isProtected(String id, long now) {
         Long deadline = protectedUntil.get(id);
@@ -110,13 +137,8 @@ public final class OwnedMediaIndex {
         return true;
     }
     public synchronized List<String> expire(BridgeConfig cfg, long now) throws IOException {
-        List<String> expired = new ArrayList<>();
-        for (Entry e : List.copyOf(entries.values())) {
-            if (!isProtected(e.id(), now) && now - e.created() >= cfg.cacheTtlMinutes * 60_000L) {
-                delete(e.id()); expired.add(e.id());
-            }
-        }
-        return List.copyOf(expired);
+        return discard(oldest().stream().filter(e -> !isProtected(e.id(),now)
+                && now-e.created() >= cfg.cacheTtlMinutes*60000L).toList(),cfg,0,0,true);
     }
     public record CleanupPreview(int images,long bytes,int protectedImages){}
     public synchronized CleanupPreview preview(BridgeConfig cfg,boolean expiredOnly){
@@ -128,9 +150,8 @@ public final class OwnedMediaIndex {
         return new CleanupPreview(count,total,protectedCount);
     }
     public synchronized int clearUnprotected()throws IOException{
-        int count=0;long now=clock.getAsLong();
-        for(String id:List.copyOf(entries.keySet()))if(!isProtected(id,now)&&delete(id))count++;
-        return count;
+        long now=clock.getAsLong();
+        return discard(oldest().stream().filter(e -> !isProtected(e.id(),now)).toList(),null,0,0,true).size();
     }
     public List<String> ids() { return ids; }
     public long bytes() { return bytes; }

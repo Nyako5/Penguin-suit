@@ -2,6 +2,7 @@ package dev.penguinsuit.emoji;
 
 import dev.penguinsuit.config.BridgeConfig;
 import dev.penguinsuit.media.MediaException;
+import dev.penguinsuit.media.LimitedImageOutput;
 import java.awt.AlphaComposite;
 import java.awt.image.*;
 import java.io.*;
@@ -27,7 +28,7 @@ public final class ApngGif {
         var writers=ImageIO.getImageWritersByFormatName("gif");
         if(!writers.hasNext())throw new MediaException("emoji_gif_writer_missing");
         var writer=writers.next();
-        try(var output=new LimitedImageOutput(limit)){
+        try(var output=new LimitedImageOutput(limit,"emoji_gif_byte_limit")){
             writer.setOutput(output);writer.prepareWriteSequence(null);
             BufferedImage canvas=new BufferedImage(a.width(),a.height(),BufferedImage.TYPE_INT_ARGB);
             double elapsed=0;long encodedDelay=0;
@@ -186,23 +187,6 @@ public final class ApngGif {
             do{n+=counts[colors.get(at++)];}while(at<colors.size()-1&&n<population/2);
             return List.of(new Box(new ArrayList<>(colors.subList(0,at)),counts),new Box(new ArrayList<>(colors.subList(at,colors.size())),counts));
         }
-    }
-    /** Seekable bounded in-memory output: ImageIO cannot grow beyond the configured download/cache budget. */
-    private static final class LimitedImageOutput extends ImageOutputStreamImpl {
-        private byte[] buffer;private int size;private final int limit;
-        LimitedImageOutput(long limit)throws MediaException{
-            if(limit<1||limit>Integer.MAX_VALUE-8)throw new MediaException("emoji_gif_byte_limit");this.limit=(int)limit;buffer=new byte[Math.min(8192,this.limit)];
-        }
-        private void capacity(int n)throws IOException{
-            if(streamPos+n>limit)throw new MediaException("emoji_gif_byte_limit");
-            if(streamPos+n>buffer.length)buffer=Arrays.copyOf(buffer,(int)Math.min(limit,Math.max(streamPos+n,(long)buffer.length*2)));
-        }
-        @Override public int read(){bitOffset=0;return streamPos>=size?-1:buffer[(int)streamPos++]&255;}
-        @Override public int read(byte[] b,int off,int len){bitOffset=0;if(len==0)return 0;if(streamPos>=size)return -1;int n=Math.min(len,size-(int)streamPos);System.arraycopy(buffer,(int)streamPos,b,off,n);streamPos+=n;return n;}
-        @Override public void write(int value)throws IOException{flushBits();capacity(1);buffer[(int)streamPos++]=(byte)value;size=Math.max(size,(int)streamPos);}
-        @Override public void write(byte[] b,int off,int len)throws IOException{flushBits();capacity(len);System.arraycopy(b,off,buffer,(int)streamPos,len);streamPos+=len;size=Math.max(size,(int)streamPos);}
-        @Override public long length(){return size;}
-        byte[] bytes(){return Arrays.copyOf(buffer,size);}
     }
     private ApngGif(){}
 }

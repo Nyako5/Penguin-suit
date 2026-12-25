@@ -27,7 +27,12 @@ public final class ReplyLedger {
     private final Path path;
     private final LinkedHashMap<UUID,Entry> entries=new LinkedHashMap<>();
     private final Map<String,UUID> references=new HashMap<>(),sources=new HashMap<>(),images=new HashMap<>();
-    private boolean dirty;
+    // Entries are immutable. Serialize snapshots outside the monitor used by chat handlers.
+    private final Object writer = new Object();
+    private final TreeMap<Long, Set<UUID>> created = new TreeMap<>();
+    private long revision, savedRevision;
+    private boolean batchReceipts;
+    public synchronized void batchReceipts() { batchReceipts = true; }
     private long bytes;
     private int maxEntries;
     private long maxBytes,retention;
@@ -53,8 +58,9 @@ public final class ReplyLedger {
     private static String key(Scope scope,String id){return scope.app()+"/"+scope.group()+"/"+id;}
     private static long weight(Entry e){return JSON.toJson(e).getBytes(StandardCharsets.UTF_8).length+1L;}
     private void rebuild(){
-        references.clear();sources.clear();images.clear();bytes=0;
+        references.clear();sources.clear();images.clear();created.clear();bytes=0;
         for(Entry e:entries.values()){
+            created.computeIfAbsent(e.created(), k -> new LinkedHashSet<>()).add(e.id());
             bytes+=weight(e);for(String id:e.qqIds())index(sources,key(e.scope(),id),e.id());
             for(String ref:e.references())index(references,key(e.scope(),ref),e.id());
             for(String image:e.images())index(images,key(e.scope(),image),e.id());
@@ -73,7 +79,7 @@ public final class ReplyLedger {
         UUID id;do{id=UUID.randomUUID();}while(id.equals(HiddenReplyId.UNRESOLVED)||entries.containsKey(id));
         Entry e=new Entry(id,scope,author,HiddenReplyId.bounded(display,128),HiddenReplyId.bounded(text,8192),now,replyTo,
                 media,qqId==null||qqId.isBlank()?Set.of():Set.of(qqId),safeRefs(refs),Set.of(),false,Map.of());
-        put(e);return e;
+        put(e);prune(now);return e;
     }
     private static Set<String> safeRefs(Collection<String> values){
         Set<String> result=new LinkedHashSet<>();if(values!=null)for(String s:values)if(s!=null&&!s.isBlank()&&s.length()<=4096){result.add(s);if(result.size()==32)break;}return result;
@@ -84,8 +90,9 @@ public final class ReplyLedger {
         for(String ref:e.references()){UUID old=references.get(key(e.scope(),ref));if(old!=null&&!old.equals(e.id()))throw new Invalid("reply_reference_collision");}
         for(String src:e.qqIds()){UUID old=sources.get(key(e.scope(),src));if(old!=null&&!old.equals(e.id()))throw new Invalid("reply_source_collision");}
         for(String img:e.images()){UUID old=images.get(key(e.scope(),img));if(old!=null&&!old.equals(e.id()))throw new Invalid("reply_image_collision");}
+        if (before == null) created.computeIfAbsent(e.created(), k -> new LinkedHashSet<>()).add(e.id());
         entries.put(e.id(),e);if(before!=null)bytes-=weight(before);bytes+=weight(e);
-        for(String ref:e.references())references.put(key(e.scope(),ref),e.id());for(String src:e.qqIds())sources.put(key(e.scope(),src),e.id());for(String img:e.images())images.put(key(e.scope(),img),e.id());dirty=true;
+        for(String ref:e.references())references.put(key(e.scope(),ref),e.id());for(String src:e.qqIds())sources.put(key(e.scope(),src),e.id());for(String img:e.images())images.put(key(e.scope(),img),e.id());revision++;
     }
     public synchronized Entry get(UUID id){return id==null?null:entries.get(id);}
     public synchronized Entry byReference(Scope scope,String reference){
@@ -133,14 +140,21 @@ public final class ReplyLedger {
         Entry e=require(id);Set<UUID> all=new HashSet<>(e.viewers());all.addAll(viewers);
         Entry next=new Entry(e.id(),e.scope(),e.author(),e.display(),e.text(),e.created(),e.replyTo(),e.images(),e.qqIds(),e.references(),all,true,e.imageReferences());put(next);return next;
     }
-    public synchronized void receipt(UUID id,String qqId,String ref)throws IOException{
+    public void receipt(UUID id,String qqId,String ref)throws IOException{
         receipt(id,qqId,ref,"");
     }
-    public synchronized void receipt(UUID id,String qqId,String ref,String image)throws IOException{
+    public void receipt(UUID id,String qqId,String ref,String image)throws IOException{
         albumReceipt(id,qqId,ref,image==null||image.isBlank()?List.of():List.of(image));
     }
     /** All images of a newly forwarded album share one QQ bubble and one durable receipt. */
-    public synchronized void albumReceipt(UUID id,String qqId,String ref,List<String> album)throws IOException{
+    public void albumReceipt(UUID id,String qqId,String ref,List<String> album)throws IOException{
+        synchronized (this) {
+            recordReceipt(id,qqId,ref,album);
+            if (batchReceipts) return;
+        }
+        flush();
+    }
+    private void recordReceipt(UUID id,String qqId,String ref,List<String> album){
         Entry e=require(id);Set<String> ids=new LinkedHashSet<>(e.qqIds()),refs=new LinkedHashSet<>(e.references());
         if(qqId!=null&&!qqId.isBlank())ids.add(qqId);if(ref!=null&&!ref.isBlank())refs.add(ref);
         Map<String,String> mediaRefs=new HashMap<>(e.imageReferences());
@@ -150,7 +164,7 @@ public final class ReplyLedger {
                 String old=mediaRefs.putIfAbsent(image,ref);if(old!=null&&!old.equals(ref))throw new Invalid("reply_image_receipt_conflict");
             }
         }
-        put(new Entry(e.id(),e.scope(),e.author(),e.display(),e.text(),e.created(),e.replyTo(),e.images(),ids,refs,e.viewers(),e.published(),mediaRefs));flush();
+        put(new Entry(e.id(),e.scope(),e.author(),e.display(),e.text(),e.created(),e.replyTo(),e.images(),ids,refs,e.viewers(),e.published(),mediaRefs));
     }
     public synchronized Entry resolve(Scope scope,UUID viewer,String sender,String text,String image,long now){
         prune(now);HiddenReplyId.Parsed parsed=HiddenReplyId.parse(text);
@@ -180,17 +194,36 @@ public final class ReplyLedger {
         return noTime.equals("<"+e.display()+"> "+plain)||noTime.equals("<"+e.author().name()+"> "+plain);
     }
     private Entry require(UUID id){Entry e=get(id);if(e==null)throw new Invalid("original_expired");return e;}
-    public synchronized void prune(long now){
-        boolean changed=entries.values().removeIf(e->now-e.created()>retention);
-        if(changed){dirty=true;rebuild();}
-        var it=entries.values().iterator();while((entries.size()>maxEntries||bytes>maxBytes)&&it.hasNext()){
-            Entry e=it.next();it.remove();bytes-=weight(e);changed=true;dirty=true;
-        }
-        if(changed)rebuild();
+    public synchronized void prune(long now) {
+        while (!created.isEmpty() && now - created.firstKey() > retention)
+            remove(entries.get(created.firstEntry().getValue().iterator().next()));
+        while (!entries.isEmpty() && (entries.size() > maxEntries || bytes > maxBytes))
+            remove(entries.firstEntry().getValue());
     }
-    public synchronized void flush()throws IOException{
-        if(!dirty)return;prune(System.currentTimeMillis());State state=new State();state.messages.addAll(entries.values());
-        BridgeConfig.atomicWrite(path,JSON.toJson(state));dirty=false;
+    private void remove(Entry e) {
+        entries.remove(e.id());
+        var group = created.get(e.created());
+        group.remove(e.id());
+        if (group.isEmpty()) created.remove(e.created());
+        for (String id : e.qqIds()) sources.remove(key(e.scope(),id),e.id());
+        for (String ref : e.references()) references.remove(key(e.scope(),ref),e.id());
+        for (String img : e.images()) images.remove(key(e.scope(),img),e.id());
+        bytes -= weight(e);
+        revision++;
+    }
+    public void flush() throws IOException {
+        synchronized (writer) {
+            State snapshot = new State();
+            long version;
+            synchronized (this) {
+                prune(System.currentTimeMillis());
+                if (revision == savedRevision) return;
+                version = revision;
+                snapshot.messages.addAll(entries.values());
+            }
+            BridgeConfig.atomicWrite(path,JSON.toJson(snapshot));
+            synchronized (this) { savedRevision = version; }
+        }
     }
     public synchronized int size(){return entries.size();}
     public synchronized long bytes(){return bytes;}

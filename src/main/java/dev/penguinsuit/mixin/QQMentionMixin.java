@@ -19,10 +19,13 @@ public abstract class QQMentionMixin {
         if (!(value instanceof GroupMessage message)) return original.call(listener, value);
         var replies=dev.penguinsuit.PenguinSuit.replies();
         var reference=replies!=null&&replies.enabled()?replies.captureIncoming(event):dev.penguinsuit.reply.QqReplyData.NONE;
-        GroupMessage normalized=reference==dev.penguinsuit.reply.QqReplyData.NONE?message:reference.normalize(message);
+        GroupMessage body = reference.normalize(message);
+        GroupMessage normalized = dev.penguinsuit.config.RuntimeSettings.get().enabled
+                ? dev.penguinsuit.bridge.QqShareSummary.normalize(body) : body;
         var directory = dev.penguinsuit.PenguinSuit.mentions();
         if (directory != null) directory.observeQq(normalized, event.get("mentions"), event.get("author"));
-        return dev.penguinsuit.reply.QqReplyData.during(normalized,reference,
-                ()->QqMentions.during(normalized,event.get("mentions"),()->original.call(listener,normalized)));
+        return dev.penguinsuit.bridge.ShareLink.during(body,normalized,event,
+                ()->dev.penguinsuit.reply.QqReplyData.during(normalized,reference,
+                ()->QqMentions.during(normalized,event.get("mentions"),()->original.call(listener,normalized))));
     }
 }

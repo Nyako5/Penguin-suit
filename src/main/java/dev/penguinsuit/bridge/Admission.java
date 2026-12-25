@@ -29,6 +29,8 @@ public final class Admission {
     }
     /** Keep queued/preparing/publication-pending IDs protected even when the ordinary dedup TTL expires. */
     public synchronized void complete(String key,long now){if(pending.remove(key))seen.put(key,now);}
+    /** Cancel future rate-limit reservations, retaining deduplication and in-flight accounting. */
+    public synchronized void resetSchedule(){senders.clear();groups.clear();}
     public synchronized int pending(){return pending.size();}
     private void trimSeen(){
         var it=seen.keySet().iterator();while(seen.size()>4096&&it.hasNext())if(!pending.contains(it.next()))it.remove();

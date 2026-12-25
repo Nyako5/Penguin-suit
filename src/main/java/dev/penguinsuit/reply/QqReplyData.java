@@ -61,7 +61,7 @@ public record QqReplyData(String currentReference,String targetReference,String 
         boolean unsupported=isReply&&content.isBlank()&&!attachments&&event.get("msg_elements") instanceof List<?> list&&!list.isEmpty();
         // Flattened quote transcripts are not the new author's body. Never replay them as fresh @ or commands.
         if(unsupported)content="（QQ 回复消息正文暂无法解析）";
-        return new QqReplyData(own,target,HiddenReplyId.bounded(quote.sender(),128),HiddenReplyId.bounded(quote.text(),8192),isReply,unsupported,content,
+        return new QqReplyData(own,target,HiddenReplyId.bounded(quote.sender(),128),HiddenReplyId.bounded(dev.penguinsuit.bridge.QqShareSummary.preview(quote.text()),8192),isReply,unsupported,content,
                 quote.openid(),quote.source(),quote.bot(),shape,
                 diagnostics?QqReplyTrace.describe(event):"");
     }
